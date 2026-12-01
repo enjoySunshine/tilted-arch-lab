@@ -15,6 +15,98 @@ function isAroundEqual(a: number, b: number) {
     return Math.abs(a - b) < EPSILON;
 }
 
+function normalizeRadian(angle: number) {
+    let r = angle % PI2;
+    if (r < 0) {
+        r += PI2;
+    }
+    return r;
+}
+
+/**
+ * 倾斜椭圆弧（椭圆自身带倾斜角 psi）填充区域的包含判断。
+ *
+ * 椭圆弧 + 闭合弦围成的是椭圆「弓形」。查询点先经椭圆局部坐标系的逆变换
+ * （逆旋转 + 按半轴归一）映射到单位圆盘，随后：
+ *   1. 落在单位圆盘外，直接判定不在区域内；
+ *   2. 落在闭合弦上（长度比例容差内），判定在区域内；
+ *   3. 落在弧按 sweep 方向扫过的扇形角区间外，判定不在区域内；
+ *   4. 再用点相对闭合弦的位置，区分弓形（弧凸起一侧，保留）与扇形里被弦切去
+ *      的圆心侧三角形（排除）。
+ *
+ * @param cx, cy 椭圆中心（世界坐标）
+ * @param rx, ry 椭圆横/竖半轴
+ * @param psi 椭圆长轴相对 x 轴的倾斜角（弧度）
+ * @param t0 弧起始参数角
+ * @param span 扫掠幅度（恒为非负）
+ * @param anticlockwise 弧是否逆时针遍历
+ * @param x, y 查询点（世界坐标）
+ */
+function containRotatedEllipseArc(
+    cx: number, cy: number, rx: number, ry: number, psi: number,
+    t0: number, span: number, anticlockwise: boolean,
+    x: number, y: number
+): boolean {
+    // 逆旋转 + 按半轴归一，映射到单位圆盘局部坐标
+    const dx = x - cx;
+    const dy = y - cy;
+    const cosPsi = Math.cos(psi);
+    const sinPsi = Math.sin(psi);
+    const lx = cosPsi * dx + sinPsi * dy;
+    const ly = -sinPsi * dx + cosPsi * dy;
+    const ux = lx / rx;
+    const uy = ly / ry;
+
+    // 单位圆盘外
+    if (ux * ux + uy * uy > 1 + 1e-9) {
+        return false;
+    }
+
+    const worldPoint = (t: number): [number, number] => {
+        const ex = rx * Math.cos(t);
+        const ey = ry * Math.sin(t);
+        return [
+            cx + cosPsi * ex - sinPsi * ey,
+            cy + sinPsi * ex + cosPsi * ey
+        ];
+    };
+    const cross = (ax: number, ay: number, bx: number, by: number) => ax * by - ay * bx;
+
+    // 弧的终点参数与弧中点（凸起顶点）参数由 sweep 方向决定。
+    // 存储约定：anticlockwise=false（SVG sweep=1）时弧沿参数递增方向扫
+    // [t0, t0+span]；anticlockwise=true 时沿递减方向扫 [t0-span, t0]。
+    const endT = anticlockwise ? t0 - span : t0 + span;
+    const bulgeT = anticlockwise ? t0 - span / 2 : t0 + span / 2;
+    const p0 = worldPoint(t0);
+    const p1 = worldPoint(endT);
+    const bulge = worldPoint(bulgeT);
+
+    const chordX = p1[0] - p0[0];
+    const chordY = p1[1] - p0[1];
+    const chordLen = Math.hypot(chordX, chordY);
+    const pointSide = cross(chordX, chordY, x - p0[0], y - p0[1]);
+
+    // 落在闭合弦上的点属于区域。放在扇形判断之前，避免边界处角度归一的数值抖动。
+    if (Math.abs(pointSide) <= 1e-6 * Math.max(1, chordLen)) {
+        return true;
+    }
+
+    // 弧按 sweep 方向扫过的扇形角区间
+    if (span < PI2 - 1e-4) {
+        const pointAngle = normalizeRadian(Math.atan2(uy, ux));
+        const inSector = anticlockwise
+            ? normalizeRadian(t0 - pointAngle) <= span + 1e-9
+            : normalizeRadian(pointAngle - t0) <= span + 1e-9;
+        if (!inSector) {
+            return false;
+        }
+    }
+
+    // 只保留弦的弧凸起一侧（圆心侧的三角形被弦切去）
+    const bulgeSide = cross(chordX, chordY, bulge[0] - p0[0], bulge[1] - p0[1]);
+    return Math.sign(bulgeSide) === Math.sign(pointSide);
+}
+
 // 临时数组
 const roots = [-1, -1, -1];
 const extrema = [-1, -1];
@@ -219,6 +311,9 @@ function containPath(
     let y0 = 0;
     let x1;
     let y1;
+    // 当前子路径是否由带倾斜角的椭圆弧几何判定完整处理（弧+弦已在其中判定）。
+    // 此类子路径不再额外累加闭合弦的绕数，避免重复计入。
+    let rotatedArcSubpath = false;
 
     for (let i = 0; i < len;) {
         const cmd = data[i++];
@@ -226,9 +321,10 @@ function containPath(
         // Begin a new subpath
         if (cmd === CMD.M && i > 1) {
             // Close previous subpath
-            if (!isStroke) {
+            if (!isStroke && !rotatedArcSubpath) {
                 w += windingLine(xi, yi, x0, y0, x, y);
             }
+            rotatedArcSubpath = false;
             // 如果被任何一个 subpath 包含
             // if (w !== 0) {
             //     return true;
@@ -255,6 +351,7 @@ function containPath(
                 y0 = data[i++];
                 xi = x0;
                 yi = y0;
+                rotatedArcSubpath = false;
                 break;
             case CMD.L:
                 if (isStroke) {
@@ -315,10 +412,22 @@ function containPath(
                 const ry = data[i++];
                 const theta = data[i++];
                 const dTheta = data[i++];
-                i += 1;
+                const psi = data[i++];
                 const anticlockwise = !!(1 - data[i++]);
-                x1 = Math.cos(theta) * rx + cx;
-                y1 = Math.sin(theta) * ry + cy;
+                const cosPsi = Math.cos(psi);
+                const sinPsi = Math.sin(psi);
+                // 椭圆弧端点（考虑椭圆自身的倾斜角 psi）
+                const ellipsePoint = (angle: number) => {
+                    const lx = Math.cos(angle) * rx;
+                    const ly = Math.sin(angle) * ry;
+                    return [
+                        cx + cosPsi * lx - sinPsi * ly,
+                        cy + sinPsi * lx + cosPsi * ly
+                    ] as [number, number];
+                };
+                const startPoint = ellipsePoint(theta);
+                x1 = startPoint[0];
+                y1 = startPoint[1];
                 // 不是直接使用 arc 命令
                 if (!isFirst) {
                     w += windingLine(xi, yi, x1, y1, x, y);
@@ -328,9 +437,9 @@ function containPath(
                     x0 = x1;
                     y0 = y1;
                 }
-                // zr 使用scale来模拟椭圆, 这里也对x做一定的缩放
-                const _x = (x - cx) * ry / rx + cx;
                 if (isStroke) {
+                    // zr 使用scale来模拟椭圆, 这里也对x做一定的缩放（描边路径暂不处理椭圆倾斜）
+                    const _x = (x - cx) * ry / rx + cx;
                     if (arc.containStroke(
                         cx, cy, ry, theta, theta + dTheta, anticlockwise,
                         lineWidth, _x, y
@@ -338,14 +447,28 @@ function containPath(
                         return true;
                     }
                 }
+                else if (psi) {
+                    // 带倾斜角的椭圆弧：用几何弓形判定，直接决定点是否落在填充区域内。
+                    // 该判定已包含闭合弦，标记本子路径跳过后续的闭合弦绕数。
+                    rotatedArcSubpath = true;
+                    if (containRotatedEllipseArc(
+                        cx, cy, rx, ry, psi, theta, dTheta, anticlockwise, x, y
+                    )) {
+                        return true;
+                    }
+                }
                 else {
+                    // 不倾斜：沿用既有的圆/椭圆绕数判定
+                    // zr 使用scale来模拟椭圆, 这里也对x做一定的缩放
+                    const _x = (x - cx) * ry / rx + cx;
                     w += windingArc(
                         cx, cy, ry, theta, theta + dTheta, anticlockwise,
                         _x, y
                     );
                 }
-                xi = Math.cos(theta + dTheta) * rx + cx;
-                yi = Math.sin(theta + dTheta) * ry + cy;
+                const endPoint = ellipsePoint(theta + dTheta);
+                xi = endPoint[0];
+                yi = endPoint[1];
                 break;
             case CMD.R:
                 x0 = xi = data[i++];
@@ -379,7 +502,10 @@ function containPath(
                 }
                 else {
                     // Close a subpath
-                    w += windingLine(xi, yi, x0, y0, x, y);
+                    // 倾斜椭圆弧子路径的闭合弦已在几何判定中处理，不再重复计入
+                    if (!rotatedArcSubpath) {
+                        w += windingLine(xi, yi, x0, y0, x, y);
+                    }
                     // 如果被任何一个 subpath 包含
                     // FIXME subpaths may overlap
                     // if (w !== 0) {
@@ -388,10 +514,11 @@ function containPath(
                 }
                 xi = x0;
                 yi = y0;
+                rotatedArcSubpath = false;
                 break;
         }
     }
-    if (!isStroke && !isAroundEqual(yi, y0)) {
+    if (!isStroke && !isAroundEqual(yi, y0) && !rotatedArcSubpath) {
         w += windingLine(xi, yi, x0, y0, x, y) || 0;
     }
     return w !== 0;

@@ -9,7 +9,10 @@ const mathMin = Math.min;
 const mathMax = Math.max;
 const mathSin = Math.sin;
 const mathCos = Math.cos;
-const PI2 = Math.PI * 2;
+const mathAtan2 = Math.atan2;
+const mathAbs = Math.abs;
+const PI = Math.PI;
+const PI2 = PI * 2;
 
 const start = vec2.create();
 const end = vec2.create();
@@ -122,10 +125,12 @@ export function fromQuadratic(
 
 /**
  * 从圆弧中计算出最小包围盒，写入`min`和`max`中
+ *
+ * @param psi 椭圆长轴相对 x 轴的倾斜角（弧度），为 0 时退化为轴对齐椭圆
  */
 export function fromArc(
     x: number, y: number, rx: number, ry: number, startAngle: number, endAngle: number, anticlockwise: boolean,
-    min: vec2.VectorArray, max: vec2.VectorArray
+    min: vec2.VectorArray, max: vec2.VectorArray, psi?: number
 ) {
     const vec2Min = vec2.min;
     const vec2Max = vec2.max;
@@ -135,10 +140,86 @@ export function fromArc(
 
     if (diff % PI2 < 1e-4 && diff > 1e-4) {
         // Is a circle
+        if (psi) {
+            // 倾斜椭圆整圆：包围盒由两个半轴在世界坐标轴上的投影决定
+            const cosPsi = mathCos(psi);
+            const sinPsi = mathSin(psi);
+            const halfW = mathAbs(rx * cosPsi) + mathAbs(ry * sinPsi);
+            const halfH = mathAbs(rx * sinPsi) + mathAbs(ry * cosPsi);
+            min[0] = x - halfW;
+            min[1] = y - halfH;
+            max[0] = x + halfW;
+            max[1] = y + halfH;
+            return;
+        }
         min[0] = x - rx;
         min[1] = y - ry;
         max[0] = x + rx;
         max[1] = y + ry;
+        return;
+    }
+
+    if (psi) {
+        // 倾斜椭圆弧：在椭圆局部坐标系下求极值参数，再经 R(psi) 变换到世界坐标。
+        // 世界坐标 P(t) = center + R(psi) * (rx cos t, ry sin t)，即
+        //   x(t) = x + A cos t + B sin t,  A = rx cos psi, B = -ry sin psi
+        //   y(t) = y + C cos t + D sin t,  C = rx sin psi, D =  ry cos psi
+        const cosPsi = mathCos(psi);
+        const sinPsi = mathSin(psi);
+        const A = rx * cosPsi;
+        const B = -ry * sinPsi;
+        const C = rx * sinPsi;
+        const D = ry * cosPsi;
+
+        const rotatedPoint = (t: number) => {
+            const cosT = mathCos(t);
+            const sinT = mathSin(t);
+            extremity[0] = x + A * cosT + B * sinT;
+            extremity[1] = y + C * cosT + D * sinT;
+        };
+        const includePoint = () => {
+            min[0] = mathMin(min[0], extremity[0]);
+            min[1] = mathMin(min[1], extremity[1]);
+            max[0] = mathMax(max[0], extremity[0]);
+            max[1] = mathMax(max[1], extremity[1]);
+        };
+
+        rotatedPoint(startAngle);
+        includePoint();
+        rotatedPoint(endAngle);
+        includePoint();
+
+        // x(t) 取极值时 tan t = B / A；y(t) 取极值时 tan t = D / C
+        const candidateAngles: number[] = [];
+        if (isFinite(B) && isFinite(A)) {
+            const tx = mathAtan2(B, A);
+            candidateAngles.push(tx, tx + PI);
+        }
+        if (isFinite(D) && isFinite(C)) {
+            const ty = mathAtan2(D, C);
+            candidateAngles.push(ty, ty + PI);
+        }
+
+        // 把候选参数归一到与弧相同的角度遍历区间内再判断归属
+        let rangeStart = startAngle;
+        let rangeEnd = endAngle;
+        if (anticlockwise) {
+            rangeStart = endAngle;
+            rangeEnd = startAngle;
+        }
+        if (rangeStart > rangeEnd) {
+            rangeEnd += PI2;
+        }
+        for (let k = 0; k < candidateAngles.length; k++) {
+            let t = candidateAngles[k];
+            while (t < rangeStart) {
+                t += PI2;
+            }
+            if (t <= rangeEnd) {
+                rotatedPoint(t);
+                includePoint();
+            }
+        }
         return;
     }
 

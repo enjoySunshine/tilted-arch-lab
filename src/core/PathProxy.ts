@@ -539,23 +539,44 @@ export default class PathProxy {
                     const ry = data[i++];
                     const startAngle = data[i++];
                     const endAngle = data[i++] + startAngle;
-                    i += 1;
+                    const psi = data[i++];
                     const anticlockwise = !data[i++];
+
+                    // 椭圆弧端点（考虑椭圆自身的倾斜角 psi）。
+                    // psi 为 0 时沿用轴对齐公式，保证不倾斜椭圆的数值与历史实现完全一致。
+                    const cosPsi = mathCos(psi);
+                    const sinPsi = mathSin(psi);
+                    const arcPoint = (angle: number, out: number[]) => {
+                        if (psi) {
+                            const lx = mathCos(angle) * rx;
+                            const ly = mathSin(angle) * ry;
+                            out[0] = cx + cosPsi * lx - sinPsi * ly;
+                            out[1] = cy + sinPsi * lx + cosPsi * ly;
+                        }
+                        else {
+                            out[0] = mathCos(angle) * rx + cx;
+                            out[1] = mathSin(angle) * ry + cy;
+                        }
+                    };
+                    const startPt: number[] = [];
+                    const endPt: number[] = [];
 
                     if (isFirst) {
                         // 直接使用 arc 命令
                         // 第一个命令起点还未定义
-                        x0 = mathCos(startAngle) * rx + cx;
-                        y0 = mathSin(startAngle) * ry + cy;
+                        arcPoint(startAngle, startPt);
+                        x0 = startPt[0];
+                        y0 = startPt[1];
                     }
 
                     fromArc(
                         cx, cy, rx, ry, startAngle, endAngle,
-                        anticlockwise, min2, max2
+                        anticlockwise, min2, max2, psi
                     );
 
-                    xi = mathCos(endAngle) * rx + cx;
-                    yi = mathSin(endAngle) * ry + cy;
+                    arcPoint(endAngle, endPt);
+                    xi = endPt[0];
+                    yi = endPt[1];
                     break;
                 case CMD.R:
                     x0 = xi = data[i++];
